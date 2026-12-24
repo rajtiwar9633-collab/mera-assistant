@@ -1,0 +1,413 @@
+name: Build Friday
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          J=src/main/java/com/mera/assistant
+          mkdir -p $J src/main/assets src/main/res/xml
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-in-0.4 src/main/assets/model
+          echo "en-in-1" > src/main/assets/model/uuid
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'friday'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mera.assistant'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mera.assistant'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 11
+                  versionName '11.0'
+                  ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+              }
+              lint { checkReleaseBuilds false }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <application android:label="Friday">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Listen"/>
+                  <service android:name=".Control" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/control"/>
+                  </service>
+                  <receiver android:name=".Boot" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/res/xml/control.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"/>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+
+          public class MainActivity extends Activity {
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != 0
+                          || checkSelfPermission(Manifest.permission.READ_CONTACTS) != 0)
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                              Manifest.permission.READ_CONTACTS}, 1);
+                  else go();
+              }
+              public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == 0) go();
+                  else finish();
+              }
+              void go() {
+                  startForegroundService(new Intent(this, Listen.class));
+                  if (!Settings.System.canWrite(this))
+                      startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                              Uri.parse("package:" + getPackageName())));
+                  finish();
+              }
+          }
+          EOF
+
+          cat > $J/Boot.java <<'EOF'
+          package com.mera.assistant;
+          import android.content.*;
+          public class Boot extends BroadcastReceiver {
+              public void onReceive(Context c, Intent i) {
+                  if (c.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == 0)
+                      c.startForegroundService(new Intent(c, Listen.class));
+              }
+          }
+          EOF
+
+          cat > $J/Control.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Path;
+          import android.util.DisplayMetrics;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.List;
+
+          public class Control extends AccessibilityService {
+              static Control me;
+              protected void onServiceConnected() { me = this; }
+              public boolean onUnbind(Intent i) { me = null; return false; }
+              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onInterrupt() {}
+
+              void scroll(boolean down) {
+                  DisplayMetrics d = getResources().getDisplayMetrics();
+                  float x = d.widthPixels / 2f, h = d.heightPixels;
+                  Path p = new Path();
+                  p.moveTo(x, down ? h * 0.75f : h * 0.3f);
+                  p.lineTo(x, down ? h * 0.3f : h * 0.75f);
+                  dispatchGesture(new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(p, 0, 300))
+                          .build(), null, null);
+              }
+
+              boolean sendWhatsApp() {
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null) return false;
+                  List<AccessibilityNodeInfo> b =
+                          root.findAccessibilityNodeInfosByViewId("com.whatsapp:id/send");
+                  return !b.isEmpty() && b.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK);
+              }
+          }
+          EOF
+
+          cat > $J/Listen.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraManager;
+          import android.media.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract.CommonDataKinds.Phone;
+          import android.provider.Settings;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.Toast;
+          import java.util.*;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.StorageService;
+
+          public class Listen extends Service {
+              static final String WORDS = "friday,hello,open,torch,flashlight,flash light,on,off,"
+                  + "volume,brightness,up,down,increase,decrease,wi fi,blue tooth,screen shot,"
+                  + "back,home,scroll,message,search,send,cancel,snap chat,you tube,what's up,"
+                  + "instant gram,papa,mummy,bhai,alarm,timer,minutes,seconds,morning,evening,night,"
+                  + "zero,one,two,three,four,five,six,seven,eight,nine,ten,eleven,twelve,thirteen,"
+                  + "fourteen,fifteen,sixteen,seventeen,eighteen,nineteen,twenty,thirty,forty,fifty";
+              static final List<String> ONES = Arrays.asList(("zero one two three four five six seven "
+                  + "eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
+                  + "eighteen nineteen").split(" "));
+              static final List<String> TENS = Arrays.asList("twenty", "thirty", "forty", "fifty");
+
+              final Handler main = new Handler(Looper.getMainLooper());
+              final ToneGenerator tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+              volatile boolean running;
+              volatile long confirmUntil;
+              TextToSpeech tts;
+              Model model;
+              PowerManager.WakeLock lock;
+              String mode = "";
+
+              public IBinder onBind(Intent i) { return null; }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (i != null && "stop".equals(i.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                          new NotificationChannel("a", "Friday", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "a")
+                          .setContentTitle("Friday sun rahi hai (band karne ko tap karo)")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentIntent(PendingIntent.getService(this, 0,
+                                  new Intent(this, Listen.class).setAction("stop"),
+                                  PendingIntent.FLAG_UPDATE_CURRENT))
+                          .build());
+                  if (running) return START_STICKY;
+                  running = true;
+                  tts = new TextToSpeech(this, st -> {
+                      if (st == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("en", "IN"));
+                  });
+                  lock = getSystemService(PowerManager.class)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "friday:listen");
+                  lock.acquire();
+                  StorageService.unpack(this, "model", "model",
+                          m -> { model = m; new Thread(this::loop).start(); },
+                          e -> say("Model error"));
+                  return START_STICKY;
+              }
+
+              public void onDestroy() {
+                  running = false;
+                  if (tts != null) tts.shutdown();
+                  if (lock != null && lock.isHeld()) lock.release();
+              }
+
+              void say(String s) {
+                  main.post(() -> {
+                      Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+                      if (tts != null) tts.speak(s, TextToSpeech.QUEUE_ADD, null, "f");
+                  });
+              }
+
+              void show(String s) {
+                  main.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
+              }
+
+              static String read(String json, String key) throws Exception {
+                  return new JSONObject(json).optString(key).replace("[unk]", "").trim();
+              }
+
+              String grammar() {
+                  StringBuilder b = new StringBuilder("[\"[unk]\"");
+                  for (String w : WORDS.split(",")) b.append(",\"").append(w).append("\"");
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo app : pm.queryIntentActivities(q, 0)) {
+                      String name = app.loadLabel(pm).toString()
+                              .replaceAll("([a-z])([A-Z])", "$1 $2").toLowerCase()
+                              .replaceAll("[^a-z ]", " ").trim();
+                      if (!name.isEmpty()) b.append(",\"").append(name).append("\"");
+                  }
+                  return b.append("]").toString();
+              }
+
+              void loop() {
+                  AudioRecord mic = null;
+                  try {
+                      Recognizer cmd = new Recognizer(model, 16000.0f, grammar());
+                      Recognizer free = new Recognizer(model, 16000.0f);
+                      mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, 64000);
+                      mic.startRecording();
+                      short[] buf = new short[1600];
+                      long awake = 0, heard = 0;
+                      boolean writing = false;
+                      String msg = "", last = "";
+                      say("Friday ready");
+                      while (running) {
+                          int n = mic.read(buf, 0, buf.length);
+                          if (n <= 0) break;
+                          long now = System.currentTimeMillis();
+                          if (tts != null && tts.isSpeaking()) {
+                              heard = now;
+                              if (!writing) cmd.reset();
+                              continue;
+                          }
+                          for (int i = 0; i < n; i++)
+                              buf[i] = (short) Math.max(-32768, Math.min(32767, buf[i] * 3));
+                          Recognizer r = writing ? free : cmd;
+                          boolean end = r.acceptWaveForm(buf, n);
+                          String text = end ? read(r.getResult(), "text") : "";
+                          if (writing) {
+                              String part = end ? "" : read(r.getPartialResult(), "partial");
+                              if (!text.isEmpty()) { msg += " " + text; heard = now; }
+                              if (!part.isEmpty() && !part.equals(last)) heard = now;
+                              last = part;
+                              if (now - heard > (msg.isEmpty() && part.isEmpty() ? 8000 : 2500)) {
+                                  String done = (msg + " " + read(free.getFinalResult(), "text")).trim();
+                                  writing = false;
+                                  cmd.reset();
+                                  if (!done.isEmpty()) main.post(() -> deliver(done));
+                              }
+                              continue;
+                          }
+                          if (text.isEmpty()) continue;
+                          if (now < confirmUntil) {
+                              if (text.contains("cancel")) {
+                                  confirmUntil = 0;
+                                  say("Cancelled");
+                                  continue;
+                              }
+                              if (text.equals("send")) {
+                                  confirmUntil = 0;
+                                  main.post(() -> say(Control.me != null && Control.me.sendWhatsApp()
+                                          ? "Sent" : "Please press send"));
+                                  continue;
+                              }
+                          }
+                          if (text.contains("friday") || text.contains("hello")) {
+                              awake = now + 12000;
+                              text = text.replace("friday", "").replace("hello", "").trim();
+                              tone.startTone(ToneGenerator.TONE_PROP_BEEP);
+                          }
+                          if (text.isEmpty() || now > awake) continue;
+                          awake = 0;
+                          show("Suna: " + text);
+                          if (!text.startsWith("open")
+                                  && (text.contains("message") || text.contains("search"))) {
+                              mode = text;
+                              writing = true;
+                              msg = "";
+                              last = "";
+                              heard = now;
+                              free.reset();
+                              say("Speak now");
+                          } else {
+                              String c = text;
+                              main.post(() -> run(c));
+                          }
+                      }
+                      cmd.close();
+                      free.close();
+                  } catch (Exception e) {
+                      show("Error: " + e.getMessage());
+                  } finally {
+                      if (mic != null) mic.release();
+                  }
+              }
+
+              void start(Intent i) {
+                  try {
+                      startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) {
+                      say("Not possible");
+                  }
+              }
+
+              void deliver(String text) {
+                  if (mode.contains("search")) {
+                      start(new Intent(Intent.ACTION_SEARCH)
+                              .setPackage("com.google.android.youtube").putExtra("query", text));
+                      return;
+                  }
+                  Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                          .putExtra(Intent.EXTRA_TEXT, text);
+                  if (mode.contains("snap")) {
+                      start(share.setPackage("com.snapchat.android"));
+                      return;
+                  }
+                  String num = number(mode.replace("message", "").replace("what's up", "")
+                          .replace("send", "").trim());
+                  if (num == null) {
+                      say("Contact not found");
+                      start(share.setPackage("com.whatsapp"));
+                      return;
+                  }
+                  start(new Intent(Intent.ACTION_VIEW, Uri.parse(
+                          "https://wa.me/" + num + "?text=" + Uri.encode(text)))
+                          .setPackage("com.whatsapp"));
+                  main.postDelayed(() -> {
+                      if (Control.me == null) {
+                          say("Accessibility is off. Please press send");
+                          return;
+                      }
+                      confirmUntil = System.currentTimeMillis() + 15000;
+                      say("Say send or cancel");
+                  }, 1500);
