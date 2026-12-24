@@ -122,9 +122,9 @@ jobs:
                       return;
                   }
                   if (model == null || service != null) return;
-                  try {
-                      rec = new Recognizer(model, 16000.0f);
-                      service = new SpeechService(rec, 16000.0f);
+                  try { 
+                      rec = new Recognizer(model, 16000.0f, "[\"torch on\",\"torch off\",\"open camera\",\"open you tube\",\"open what's up\",\"open face book\",\"open insta gram\",\"open chrome\",\"open settings\",\"open calculator\",\"open play store\",\"open phone\",\"open clock\",\"[unk]\"]");
+                      service =new SpeechService(rec, 16000.0f);
                       service.startListening(this, 8000);
                       out.setText("Sun raha hoon...");
                   } catch (Exception e) {
