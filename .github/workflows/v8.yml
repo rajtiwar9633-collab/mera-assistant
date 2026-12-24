@@ -1,0 +1,76 @@
+name: Build V8
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make V8
+        run: |
+          cat > prev.py <<'PREV'
+          import yaml
+          steps = yaml.safe_load(open('.github/workflows/v7.yml'))['jobs']['build']['steps']
+          s = next(x['run'] for x in steps if x.get('name') == 'Make V7')
+          open('prev.sh', 'w').write(s.rsplit('bash -e make.sh', 1)[0])
+          PREV
+          python3 prev.py
+          bash -e prev.sh
+
+          cat > v8.py <<'V8'
+          s = open('make.sh').read()
+
+          def swap(old, new):
+              global s
+              assert old in s, old
+              s = s.replace(old, new, 1)
+
+          swap(r'\"[unk]\"]', r'\"search\",\"[unk]\"]')
+          swap('new Recognizer(model, 16000.0f, WORDS)', 'new Recognizer(model, 16000.0f, words())')
+          swap('awake = now + 8000;', 'awake = now + 12000;')
+          swap('if (c.contains("gram")) c = "instagram";', 'if (c.contains("instant")) c = "instagram";')
+          swap('String to = "";', 'String to = "";\nString mode = "";')
+          swap('if (text.contains("message")) {',
+               'if (!text.startsWith("open") && (text.contains("message") || text.contains("search"))) {\nmode = text;')
+          swap('void send(String text) {', '''void send(String text) {
+              if (mode.contains("search")) {
+                  start(new Intent(Intent.ACTION_SEARCH)
+                          .setPackage("com.google.android.youtube")
+                          .putExtra("query", text));
+                  return;
+              }
+              if (mode.contains("snap")) {
+                  start(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                          .setPackage("com.snapchat.android")
+                          .putExtra(Intent.EXTRA_TEXT, text));
+                  return;
+              }''')
+          swap('static String clean(String s) {', r'''String words() {
+              StringBuilder b = new StringBuilder(WORDS.substring(0, WORDS.length() - 1));
+              PackageManager pm = getPackageManager();
+              Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              for (ResolveInfo app : pm.queryIntentActivities(q, 0)) {
+                  String name = app.loadLabel(pm).toString()
+                          .replaceAll("([a-z])([A-Z])", "$1 $2").toLowerCase()
+                          .replaceAll("[^a-z ]", " ").trim();
+                  if (!name.isEmpty()) b.append(",\"").append(name).append("\"");
+              }
+              return b.append("]").toString();
+          }
+
+          static String clean(String s) {''')
+          open('make.sh', 'w').write(s)
+          V8
+          python3 v8.py
+          bash -e make.sh
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: v8-apk
+          path: build/outputs/apk/debug/*.apk
