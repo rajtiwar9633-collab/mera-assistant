@@ -1,0 +1,85 @@
+name: Build V6
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make V6
+        run: |
+          cat > base.py <<'BASE'
+          import yaml
+          steps = yaml.safe_load(open('.github/workflows/v5.yml'))['jobs']['build']['steps']
+          s = next(x['run'] for x in steps if x.get('name') == 'Make V5')
+          open('base.sh', 'w').write(s.split('python3 patch.py')[0] + 'python3 patch.py\n')
+          BASE
+          python3 base.py
+          bash -e base.sh
+
+          cat > new.py <<'NEW'
+          s = open('make.sh').read()
+
+          def swap(old, new):
+              global s
+              assert old in s, old
+              s = s.replace(old, new, 1)
+
+          swap(r'\"[unk]\"]', r'\"volume\",\"up\",\"down\",\"papa\",\"mummy\",\"bhai\",\"[unk]\"]')
+          swap('<uses-permission android:name="android.permission.WAKE_LOCK"/>',
+               '<uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
+               '<uses-permission android:name="android.permission.READ_CONTACTS"/>')
+          swap('new String[]{Manifest.permission.RECORD_AUDIO}',
+               'new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS}')
+          swap('Model model;', 'Model model;\nString to = "";')
+          swap('if (text.contains("message")) {',
+               'if (text.contains("message")) {\nto = text.replace("message", "").trim();')
+          swap('void send(String text) {', r'''void send(String text) {
+              String num = number(to);
+              if (num == null) { say("Contact nahi mila, khud chuno"); share(text); return; }
+              start(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(
+                      "https://wa.me/" + num + "?text=" + android.net.Uri.encode(text)))
+                      .setPackage("com.whatsapp"));
+          }
+
+          String number(String name) {
+              if (name.isEmpty()) return null;
+              String col = android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER;
+              try (android.database.Cursor c = getContentResolver().query(
+                      android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                      new String[]{col},
+                      android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                              + " = ? COLLATE NOCASE",
+                      new String[]{name}, null)) {
+                  if (c == null || !c.moveToFirst()) return null;
+                  String d = c.getString(0).replaceAll("\\D", "");
+                  if (d.length() == 11 && d.startsWith("0")) d = d.substring(1);
+                  return d.length() == 10 ? "91" + d : d;
+              } catch (SecurityException e) {
+                  return null;
+              }
+          }
+
+          void share(String text) {''')
+          swap('if (s.contains("alarm")) {', '''if (s.contains("volume")) {
+              AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+              int d = s.contains("down") ? AudioManager.ADJUST_LOWER : AudioManager.ADJUST_RAISE;
+              for (int k = 0; k < 3; k++)
+                  am.adjustStreamVolume(AudioManager.STREAM_MUSIC, d, AudioManager.FLAG_SHOW_UI);
+          } else if (s.contains("alarm")) {''')
+          s = s.replace('all tron', 'friday').replace('Altron', 'Friday')
+          open('make.sh', 'w').write(s)
+          NEW
+          python3 new.py
+          bash -e make.sh
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: v6-apk
+          path: build/outputs/apk/debug/*.apk
