@@ -1,0 +1,319 @@
+name: Build V4
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p src/main/java/com/mera/assistant src/main/assets
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-in-0.4 src/main/assets/model
+          echo "en-in-1" > src/main/assets/model/uuid
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'altron'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mera.assistant'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mera.assistant'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 4
+                  versionName '4.0'
+                  ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+              }
+              lint { checkReleaseBuilds false }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <application android:label="Altron">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Listen"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/mera/assistant/MainActivity.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  Button on = new Button(this);
+                  on.setText("Altron chalu karo");
+                  Button off = new Button(this);
+                  off.setText("Band karo");
+                  box.addView(on);
+                  box.addView(off);
+                  setContentView(box);
+                  on.setOnClickListener(v -> {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                              != PackageManager.PERMISSION_GRANTED)
+                          requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                      else startForegroundService(new Intent(this, Listen.class));
+                  });
+                  off.setOnClickListener(v -> stopService(new Intent(this, Listen.class)));
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/mera/assistant/Listen.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraManager;
+          import android.media.*;
+          import android.os.*;
+          import android.provider.AlarmClock;
+          import android.widget.Toast;
+          import java.util.*;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.StorageService;
+
+          public class Listen extends Service {
+              static final String WORDS = "[\"all tron\",\"hello\",\"torch\",\"on\",\"off\",\"open\",\"camera\",\"you tube\",\"what's up\",\"face book\",\"insta gram\",\"chrome\",\"settings\",\"calculator\",\"play store\",\"phone\",\"clock\",\"message\",\"alarm\",\"timer\",\"minutes\",\"seconds\",\"morning\",\"evening\",\"night\",\"zero\",\"one\",\"two\",\"three\",\"four\",\"five\",\"six\",\"seven\",\"eight\",\"nine\",\"ten\",\"eleven\",\"twelve\",\"thirteen\",\"fourteen\",\"fifteen\",\"sixteen\",\"seventeen\",\"eighteen\",\"nineteen\",\"twenty\",\"thirty\",\"forty\",\"fifty\",\"[unk]\"]";
+              static final List<String> ONES = Arrays.asList("zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen");
+              static final List<String> TENS = Arrays.asList("twenty","thirty","forty","fifty");
+
+              final Handler main = new Handler(Looper.getMainLooper());
+              final ToneGenerator tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+              volatile boolean running;
+              Model model;
+              PowerManager.WakeLock lock;
+
+              public IBinder onBind(Intent i) { return null; }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          "a", "Altron", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "a")
+                          .setContentTitle("Altron sun raha hai")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .build());
+                  if (running) return START_STICKY;
+                  running = true;
+                  lock = getSystemService(PowerManager.class)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "altron:listen");
+                  lock.acquire();
+                  StorageService.unpack(this, "model", "model",
+                          m -> { model = m; new Thread(this::loop).start(); },
+                          e -> say("Model error: " + e.getMessage()));
+                  return START_STICKY;
+              }
+
+              public void onDestroy() {
+                  running = false;
+                  if (lock != null && lock.isHeld()) lock.release();
+              }
+
+              void say(String s) {
+                  main.post(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show());
+              }
+
+              static String read(String json, String key) throws Exception {
+                  return new JSONObject(json).optString(key).replace("[unk]", "").trim();
+              }
+
+              void loop() {
+                  AudioRecord mic = null;
+                  try {
+                      Recognizer cmd = new Recognizer(model, 16000.0f, WORDS);
+                      Recognizer free = new Recognizer(model, 16000.0f);
+                      mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, 64000);
+                      mic.startRecording();
+                      short[] buf = new short[1600];
+                      long awake = 0, heard = 0;
+                      boolean writing = false;
+                      String msg = "", last = "";
+                      say("Altron taiyaar");
+                      while (running) {
+                          int n = mic.read(buf, 0, buf.length);
+                          if (n <= 0) break;
+                          for (int i = 0; i < n; i++)
+                              buf[i] = (short) Math.max(-32768, Math.min(32767, buf[i] * 3));
+                          long now = System.currentTimeMillis();
+                          Recognizer r = writing ? free : cmd;
+                          boolean end = r.acceptWaveForm(buf, n);
+                          String text = end ? read(r.getResult(), "text") : "";
+                          if (writing) {
+                              String part = end ? "" : read(r.getPartialResult(), "partial");
+                              if (!text.isEmpty()) { msg += " " + text; heard = now; }
+                              if (!part.isEmpty() && !part.equals(last)) heard = now;
+                              last = part;
+                              if (now - heard > (msg.isEmpty() && part.isEmpty() ? 8000 : 2500)) {
+                                  String done = (msg + " " + read(free.getFinalResult(), "text")).trim();
+                                  writing = false;
+                                  cmd.reset();
+                                  if (!done.isEmpty()) main.post(() -> send(done));
+                              }
+                              continue;
+                          }
+                          if (text.isEmpty()) continue;
+                          if (text.contains("all tron") || text.contains("hello")) {
+                              awake = now + 8000;
+                              text = text.replace("all tron", "").replace("hello", "").trim();
+                              tone.startTone(ToneGenerator.TONE_PROP_BEEP);
+                          }
+                          if (text.isEmpty() || now > awake) continue;
+                          awake = 0;
+                          say("Suna: " + text);
+                          if (text.contains("message")) {
+                              writing = true;
+                              msg = "";
+                              last = "";
+                              heard = now;
+                              free.reset();
+                              tone.startTone(ToneGenerator.TONE_PROP_BEEP2);
+                              say("Message bolo");
+                          } else {
+                              String c = text;
+                              main.post(() -> run(c));
+                          }
+                      }
+                      cmd.close();
+                      free.close();
+                  } catch (Exception e) {
+                      say("Error: " + e.getMessage());
+                  } finally {
+                      if (mic != null) mic.release();
+                  }
+              }
+
+              static List<Integer> numbers(String s) {
+                  List<Integer> out = new ArrayList<>();
+                  boolean tens = false;
+                  for (String w : s.split(" ")) {
+                      int one = ONES.indexOf(w), ten = TENS.indexOf(w);
+                      if (ten >= 0) { out.add(20 + ten * 10); tens = true; continue; }
+                      if (one >= 0) {
+                          if (tens && one >= 1 && one <= 9)
+                              out.set(out.size() - 1, out.get(out.size() - 1) + one);
+                          else out.add(one);
+                      }
+                      tens = false;
+                  }
+                  return out;
+              }
+
+              void start(Intent i) {
+                  try {
+                      startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) {
+                      say("Ye nahi ho paya");
+                  }
+              }
+
+              void send(String text) {
+                  start(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                          .setPackage("com.whatsapp").putExtra(Intent.EXTRA_TEXT, text));
+              }
+
+              void run(String s) {
+                  List<Integer> n = numbers(s);
+                  if (s.contains("alarm")) {
+                      if (n.isEmpty()) { say("Time bhi bolo"); return; }
+                      int h = n.get(0), m = n.size() > 1 ? n.get(1) : 0;
+                      if ((s.contains("evening") || s.contains("night")) && h < 12) h += 12;
+                      if (h > 23 || m > 59) { say("Time samajh nahi aaya"); return; }
+                      start(new Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, h)
+                              .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+                      say("Alarm " + h + ":" + (m < 10 ? "0" : "") + m);
+                  } else if (s.contains("timer")) {
+                      if (n.isEmpty()) { say("Kitni der, ye bhi bolo"); return; }
+                      int sec = s.contains("seconds") ? n.get(0) : n.get(0) * 60;
+                      start(new Intent(AlarmClock.ACTION_SET_TIMER)
+                              .putExtra(AlarmClock.EXTRA_LENGTH, sec)
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+                  } else if (s.contains("torch")) {
+                      try {
+                          CameraManager c = (CameraManager) getSystemService(CAMERA_SERVICE);
+                          c.setTorchMode(c.getCameraIdList()[0], !s.contains("off"));
+                      } catch (Exception e) {
+                          say("Torch nahi chali");
+                      }
+                  } else {
+                      open(s);
+                  }
+              }
+
+              static String clean(String s) {
+                  return s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]", "");
+              }
+
+              void open(String said) {
+                  String c = clean(said).replace("whatsup", "whatsapp");
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String best = null;
+                  int len = 1;
+                  for (ResolveInfo app : pm.queryIntentActivities(q, 0)) {
+                      String name = clean(app.loadLabel(pm).toString());
+                      if (name.length() > len && c.contains(name)) {
+                          best = app.activityInfo.packageName;
+                          len = name.length();
+                      }
+                  }
+                  if (best != null) start(pm.getLaunchIntentForPackage(best));
+                  else say("Samajh nahi aaya");
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: v4-apk
+          path: build/outputs/apk/debug/*.apk
