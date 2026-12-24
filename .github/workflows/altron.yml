@@ -1,0 +1,232 @@
+name: Build Altron
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p src/main/java/com/mera/assistant src/main/assets
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-in-0.4 src/main/assets/model
+          echo "en-in-1" > src/main/assets/model/uuid
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'altron'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mera.assistant'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mera.assistant'
+                  minSdk 23
+                  targetSdk 28
+                  versionCode 3
+                  versionName '3.0'
+                  ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+              }
+              lint { checkReleaseBuilds false }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <application android:label="Altron">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/mera/assistant/MainActivity.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraManager;
+          import android.media.*;
+          import android.os.Bundle;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.StorageService;
+
+          public class MainActivity extends Activity {
+              static final String WORDS = "[\"torch on\",\"torch off\",\"open camera\",\"open you tube\",\"open what's up\",\"open face book\",\"open insta gram\",\"open chrome\",\"open settings\",\"open calculator\",\"open play store\",\"open phone\",\"open clock\",\"[unk]\"]";
+              TextView out;
+              Model model;
+              volatile int session;
+              boolean busy;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  Button mic = new Button(this);
+                  mic.setText("Bolo");
+                  final EditText text = new EditText(this);
+                  text.setHint("Ya yahan likho: open camera");
+                  Button go = new Button(this);
+                  go.setText("Chalao");
+                  out = new TextView(this);
+                  out.setTextSize(18);
+                  out.setText("Ruko, Altron taiyaar ho raha hai...");
+                  box.addView(mic);
+                  box.addView(text);
+                  box.addView(go);
+                  box.addView(out);
+                  setContentView(box);
+                  mic.setOnClickListener(v -> listen());
+                  go.setOnClickListener(v -> run(text.getText().toString()));
+                  StorageService.unpack(this, "model", "model",
+                          m -> { model = m; out.setText("Altron taiyaar. Bolo dabao"); },
+                          e -> out.setText("Model error: " + e.getMessage()));
+              }
+
+              void listen() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                      return;
+                  }
+                  if (model == null || busy) return;
+                  busy = true;
+                  out.setText("Sun raha hoon...");
+                  final int my = ++session;
+                  new Thread(() -> record(my)).start();
+              }
+
+              static String words(String json, String key) throws Exception {
+                  return new JSONObject(json).optString(key).replace("[unk]", "").trim();
+              }
+
+              void record(int my) {
+                  AudioRecord a = null;
+                  Recognizer r = null;
+                  String said = "";
+                  String error = null;
+                  try {
+                      r = new Recognizer(model, 16000.0f, WORDS);
+                      int min = AudioRecord.getMinBufferSize(16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      a = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                              Math.max(min, 32000));
+                      a.startRecording();
+                      short[] buf = new short[1600];
+                      long start = System.currentTimeMillis(), heard = 0;
+                      String last = "";
+                      while (session == my) {
+                          int n = a.read(buf, 0, buf.length);
+                          if (n <= 0) break;
+                          for (int i = 0; i < n; i++)
+                              buf[i] = (short) Math.max(-32768, Math.min(32767, buf[i] * 3));
+                          long now = System.currentTimeMillis();
+                          if (r.acceptWaveForm(buf, n)) {
+                              String t = words(r.getResult(), "text");
+                              if (!t.isEmpty()) { said += " " + t; heard = now; }
+                              last = "";
+                          } else {
+                              String p = words(r.getPartialResult(), "partial");
+                              if (!p.isEmpty() && !p.equals(last)) { last = p; heard = now; }
+                          }
+                          if (heard > 0 && now - heard > 2500) break;
+                          if (heard == 0 && now - start > 10000) break;
+                          if (now - start > 20000) break;
+                      }
+                      said = (said + " " + words(r.getFinalResult(), "text")).trim();
+                  } catch (Exception e) {
+                      error = e.getMessage();
+                  } finally {
+                      if (a != null) a.release();
+                      if (r != null) r.close();
+                  }
+                  final String result = said, problem = error;
+                  runOnUiThread(() -> {
+                      if (session != my) return;
+                      busy = false;
+                      if (problem != null) out.setText("Mic error: " + problem);
+                      else if (result.isEmpty()) out.setText("Kuch sunai nahi diya");
+                      else run(result);
+                  });
+              }
+
+              protected void onPause() {
+                  super.onPause();
+                  session++;
+                  busy = false;
+              }
+
+              static String clean(String s) {
+                  return s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]", "");
+              }
+
+              void run(String said) {
+                  out.setText("Suna: " + said);
+                  String c = clean(said).replace("whatsup", "whatsapp");
+                  if (c.contains("torch")) {
+                      torch(!(c.contains("off") || c.contains("band")));
+                      return;
+                  }
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String best = null;
+                  int len = 1;
+                  for (ResolveInfo app : pm.queryIntentActivities(q, 0)) {
+                      String name = clean(app.loadLabel(pm).toString());
+                      if (name.length() > len && c.contains(name)) {
+                          best = app.activityInfo.packageName;
+                          len = name.length();
+                      }
+                  }
+                  Intent open = best == null ? null : pm.getLaunchIntentForPackage(best);
+                  if (open != null) startActivity(open);
+                  else out.append("\nSamajh nahi aaya");
+              }
+
+              void torch(boolean on) {
+                  try {
+                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      m.setTorchMode(m.getCameraIdList()[0], on);
+                  } catch (Exception e) {
+                      out.setText("Torch nahi chali");
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: altron-apk
+          path: build/outputs/apk/debug/*.apk
