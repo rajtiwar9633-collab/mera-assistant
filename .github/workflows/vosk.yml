@@ -1,0 +1,207 @@
+name: Build Vosk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p src/main/java/com/mera/assistant src/main/assets
+
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-in-0.4 src/main/assets/model
+          echo "en-in-1" > src/main/assets/model/uuid
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'assistant'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mera.assistant'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mera.assistant'
+                  minSdk 23
+                  targetSdk 28
+                  versionCode 2
+                  versionName '2.0'
+                  ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+              }
+              lint { checkReleaseBuilds false }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <application android:label="Mera Assistant">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/mera/assistant/MainActivity.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraManager;
+          import android.os.Bundle;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.RecognitionListener;
+          import org.vosk.android.SpeechService;
+          import org.vosk.android.StorageService;
+
+          public class MainActivity extends Activity implements RecognitionListener {
+              TextView out;
+              Model model;
+              Recognizer rec;
+              SpeechService service;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  Button mic = new Button(this);
+                  mic.setText("Bolo");
+                  final EditText text = new EditText(this);
+                  text.setHint("Ya yahan likho: whatsapp kholo");
+                  Button go = new Button(this);
+                  go.setText("Chalao");
+                  out = new TextView(this);
+                  out.setTextSize(18);
+                  out.setText("Ruko, awaaz model load ho raha hai...");
+                  box.addView(mic);
+                  box.addView(text);
+                  box.addView(go);
+                  box.addView(out);
+                  setContentView(box);
+                  mic.setOnClickListener(v -> listen());
+                  go.setOnClickListener(v -> run(text.getText().toString()));
+                  StorageService.unpack(this, "model", "model",
+                          m -> { model = m; out.setText("Taiyaar. Bolo dabao"); },
+                          e -> out.setText("Model error: " + e.getMessage()));
+              }
+
+              void listen() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                      return;
+                  }
+                  if (model == null || service != null) return;
+                  try {
+                      rec = new Recognizer(model, 16000.0f);
+                      service = new SpeechService(rec, 16000.0f);
+                      service.startListening(this, 8000);
+                      out.setText("Sun raha hoon...");
+                  } catch (Exception e) {
+                      out.setText("Mic error: " + e.getMessage());
+                  }
+              }
+
+              void stop() {
+                  if (service == null) return;
+                  SpeechService s = service;
+                  service = null;
+                  s.stop();
+                  s.shutdown();
+                  rec.close();
+              }
+
+              public void onResult(String json) {
+                  if (service == null) return;
+                  try {
+                      String t = new JSONObject(json).optString("text");
+                      if (t.isEmpty()) return;
+                      stop();
+                      run(t);
+                  } catch (Exception e) {
+                      out.setText("Error: " + e.getMessage());
+                  }
+              }
+
+              public void onPartialResult(String s) {}
+              public void onFinalResult(String s) {}
+              public void onError(Exception e) { stop(); out.setText("Error: " + e.getMessage()); }
+              public void onTimeout() { stop(); out.setText("Kuch sunai nahi diya"); }
+
+              protected void onPause() {
+                  super.onPause();
+                  stop();
+              }
+
+              static String clean(String s) {
+                  return s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]", "");
+              }
+
+              void run(String said) {
+                  out.setText("Suna: " + said);
+                  String c = clean(said).replace("whatsup", "whatsapp");
+                  if (c.contains("torch")) {
+                      torch(!(c.contains("off") || c.contains("band")));
+                      return;
+                  }
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String best = null;
+                  int len = 1;
+                  for (ResolveInfo a : pm.queryIntentActivities(q, 0)) {
+                      String name = clean(a.loadLabel(pm).toString());
+                      if (name.length() > len && c.contains(name)) {
+                          best = a.activityInfo.packageName;
+                          len = name.length();
+                      }
+                  }
+                  Intent open = best == null ? null : pm.getLaunchIntentForPackage(best);
+                  if (open != null) startActivity(open);
+                  else out.append("\nSamajh nahi aaya");
+              }
+
+              void torch(boolean on) {
+                  try {
+                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      m.setTorchMode(m.getCameraIdList()[0], on);
+                  } catch (Exception e) {
+                      out.setText("Torch nahi chali");
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: vosk-apk
+          path: build/outputs/apk/debug/*.apk
