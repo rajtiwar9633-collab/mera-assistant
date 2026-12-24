@@ -1,0 +1,155 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p src/main/java/com/mera/assistant
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'assistant'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mera.assistant'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mera.assistant'
+                  minSdk 23
+                  targetSdk 28
+                  versionCode 1
+                  versionName '1.0'
+              }
+              lint { checkReleaseBuilds false }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Mera Assistant">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/mera/assistant/MainActivity.java <<'EOF'
+          package com.mera.assistant;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraManager;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.widget.*;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity {
+              TextView out;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  Button mic = new Button(this);
+                  mic.setText("Bolo");
+                  final EditText text = new EditText(this);
+                  text.setHint("Ya yahan likho: whatsapp kholo");
+                  Button go = new Button(this);
+                  go.setText("Chalao");
+                  out = new TextView(this);
+                  out.setTextSize(18);
+                  box.addView(mic);
+                  box.addView(text);
+                  box.addView(go);
+                  box.addView(out);
+                  setContentView(box);
+                  mic.setOnClickListener(v -> listen());
+                  go.setOnClickListener(v -> run(text.getText().toString()));
+              }
+
+              void listen() {
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+                  i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                  try {
+                      startActivityForResult(i, 1);
+                  } catch (Exception e) {
+                      out.setText("Voice service nahi mili");
+                  }
+              }
+
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != 1 || res != RESULT_OK || data == null) return;
+                  ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                  if (r != null && !r.isEmpty()) run(r.get(0));
+              }
+
+              static String clean(String s) {
+                  return s.toLowerCase().replaceAll("[^\\p{L}\\p{N}]", "");
+              }
+
+              void run(String said) {
+                  out.setText("Suna: " + said);
+                  String c = clean(said);
+                  if (c.contains("torch")) {
+                      torch(!(c.contains("off") || c.contains("band")));
+                      return;
+                  }
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  String best = null;
+                  int len = 1;
+                  for (ResolveInfo a : pm.queryIntentActivities(q, 0)) {
+                      String name = clean(a.loadLabel(pm).toString());
+                      if (name.length() > len && c.contains(name)) {
+                          best = a.activityInfo.packageName;
+                          len = name.length();
+                      }
+                  }
+                  Intent open = best == null ? null : pm.getLaunchIntentForPackage(best);
+                  if (open != null) startActivity(open);
+                  else out.append("\nSamajh nahi aaya");
+              }
+
+              void torch(boolean on) {
+                  try {
+                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      m.setTorchMode(m.getCameraIdList()[0], on);
+                  } catch (Exception e) {
+                      out.setText("Torch nahi chali");
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: assistant-apk
+          path: build/outputs/apk/debug/*.apk
